@@ -420,6 +420,57 @@ describe('post: save(): imageOptimization__resize: false', () => {
     }
   });
 
+  test('save() single: RESPONSIVE_IMAGES: true, targetDir without newPath is not import', async () => {
+    process.env.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES = 'true';
+
+    const adapter = new CloudflareR2Adapter({
+      GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX: contentPrefix,
+    });
+
+    const fileName = makeid(32);
+    const filePath = `/tmp/${fileName}`;
+    await generateImage(100, 100, filePath);
+
+    const resizeWidths = (<string>(
+      process.env.GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS
+    ))
+      .split(',')
+      .map(w => parseInt(w));
+
+    await expect(
+      adapter.save(
+        {
+          fieldname: 'file',
+          originalname: 'snake.jpg',
+          encoding: '7bit',
+          mimetype: 'image/jpeg',
+          destination: '/tmp',
+          filename: fileName,
+          path: filePath,
+          size: -1,
+          name: 'snake.jpg',
+          type: 'image/jpeg',
+          ext: '.jpg',
+        },
+        `/var/lib/ghost/content/images/${yearMonth}`
+      )
+    ).resolves.toBe(
+      `https://cdn.example.com${contentPrefix}/content/images/${yearMonth}/snake.jpg`
+    );
+
+    await expect(
+      adapter.exists(`${contentPrefix}/content/images/${yearMonth}/snake.jpg`)
+    ).resolves.toBe(true);
+
+    for (const w of resizeWidths) {
+      await expect(
+        adapter.exists(
+          contentPrefix + `/content/images/size/w${w}/${yearMonth}/snake.jpg`
+        )
+      ).resolves.toBe(true);
+    }
+  });
+
   test('save() single: png, RESPONSIVE_IMAGES: true', async () => {
     process.env.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES = 'true';
 
