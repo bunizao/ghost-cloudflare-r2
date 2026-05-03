@@ -7,6 +7,7 @@ import {Logger} from 'loglevel';
 import sharp from 'sharp';
 import {v4 as uuidv4} from 'uuid';
 import mime from 'mime';
+import {request} from 'https';
 
 const log = getLogger('ghost-cloudflare-r2');
 setLogLevel(log, 'GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL');
@@ -324,6 +325,7 @@ export default class CloudflareR2Adapter extends StorageBase {
     this.S3 = new S3Client({
       region: 'auto',
       endpoint: <string>config.GHOST_STORAGE_ADAPTER_R2_ENDPOINT,
+      forcePathStyle: true,
       credentials: {
         accessKeyId: <string>config.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID,
         secretAccessKey: <string>(
@@ -533,6 +535,37 @@ export default class CloudflareR2Adapter extends StorageBase {
     return !fileInfo.path.endsWith('_processed');
   }
 
+  warmCdnCors(fileUrl: string): Promise<void> {
+    const origin = process.env.url || process.env.GHOST_URL;
+    if (!origin || this.storageType !== StorageType.Media) {
+      return Promise.resolve();
+    }
+
+    return new Promise(resolve => {
+      const req = request(
+        fileUrl,
+        {
+          method: 'GET',
+          headers: {
+            Origin: origin,
+            Range: 'bytes=0-1',
+          },
+        },
+        res => {
+          res.resume();
+          res.on('end', () => resolve());
+        }
+      );
+
+      req.setTimeout(3000, () => {
+        req.destroy();
+        resolve();
+      });
+      req.on('error', () => resolve());
+      req.end();
+    });
+  }
+
   save(
     fileInfo: FileInfo,
     targetDir?: string,
@@ -546,10 +579,9 @@ export default class CloudflareR2Adapter extends StorageBase {
       targetDir
     );
 
-    let isImport = false;
-    if (targetDir) {
+    const isImport = !!fileInfo.newPath;
+    if (isImport) {
       log.info('Cloudflare R2 Storage Adapter: save(): Detected import.');
-      isImport = true;
       fileInfo.name = path.basename(fileInfo.name);
       fileInfo.ext = path.extname(fileInfo.name);
     }
@@ -627,6 +659,7 @@ export default class CloudflareR2Adapter extends StorageBase {
           ).then(
             () => {
               log.info('Saved', filePathR2);
+              const fileUrl = `${this.domain}/${stripLeadingSlash(filePathR2)}`;
               if (
                 ((this.ghostResize && !this.isOriginalImage(fileInfo)) ||
                   (!this.ghostResize && this.isOriginalImage(fileInfo)) ||
@@ -638,13 +671,13 @@ export default class CloudflareR2Adapter extends StorageBase {
                 this.saveResizedImages(fileInfo, fileBuffer, uuid, isImport)
                   .then(() => {
                     log.info('Generating different image sizes... Done');
-                    resolve(`${this.domain}/${stripLeadingSlash(filePathR2)}`);
+                    resolve(fileUrl);
                   })
                   .catch(reason => {
                     reject(reason);
                   });
               } else {
-                resolve(`${this.domain}/${stripLeadingSlash(filePathR2)}`);
+                this.warmCdnCors(fileUrl).then(() => resolve(fileUrl));
               }
             },
             reason => {
@@ -661,7 +694,22 @@ export default class CloudflareR2Adapter extends StorageBase {
 
   serve(): Handler {
     return (req, res, next) => {
-      next();
+      try {
+        const domainHost = new URL(this.domain).hostname;
+        if (domainHost === req.hostname) {
+          next();
+          return;
+        }
+
+        const target = stripEndingSlash(this.domain) + req.originalUrl;
+        res.redirect(302, target);
+      } catch (err) {
+        log.warn(
+          'serve(): failed to build redirect URL, falling back to next()',
+          err
+        );
+        next();
+      }
     };
   }
 }
